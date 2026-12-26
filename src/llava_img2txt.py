@@ -48,18 +48,25 @@ class LlavaImg2Txt:
             raw_image = raw_image.convert("RGB")
 
         dtype = torch.float16
-        quant_config = BitsAndBytesConfig(
-            load_in_4bit=self.use_4bit,
-            bnb_4bit_compute_dtype=dtype,
-            bnb_4bit_quant_type="fp4"
-        )
+        model_kwargs = {
+            "torch_dtype": dtype,
+            "low_cpu_mem_usage": self.use_low_cpu_mem,
+        }
+        # Only build a quantization config when quantizing: passing one at all
+        # makes transformers import (and require) bitsandbytes.
+        if self.use_4bit:
+            model_kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=dtype,
+                bnb_4bit_quant_type="fp4",
+            )
+        # `use_flash_attention_2` was removed from transformers; the supported
+        # spelling (since 4.36) is `attn_implementation`.
+        if self.use_flash2:
+            model_kwargs["attn_implementation"] = "flash_attention_2"
 
         model = LlavaForConditionalGeneration.from_pretrained(
-            self.model_id,
-            torch_dtype=dtype,
-            low_cpu_mem_usage=self.use_low_cpu_mem,
-            use_flash_attention_2=self.use_flash2,
-            quantization_config=quant_config,
+            self.model_id, **model_kwargs
         )
 
         # model.to() is not supported for 4-bit or 8-bit bitsandbytes models. With 4-bit quantization, use the model as it is, since the model will already be set to the correct devices and casted to the correct `dtype`.
@@ -67,13 +74,18 @@ class LlavaImg2Txt:
             model = model.to(model_management.get_torch_device(), torch.float16)
 
         processor = AutoProcessor.from_pretrained(self.model_id)
+        self.__configure_processor(processor, model)
         prompt_chunks = self.__get_prompt_chunks(chunk_size=4)
 
         caption = ""
         with torch.no_grad():
             for prompt_list in prompt_chunks:
                 prompt = self.__get_single_answer_prompt(prompt_list)
-                inputs = processor(prompt, raw_image, return_tensors="pt").to(
+                # Keyword arguments: newer processors take `images` first, and a
+                # positional prompt is parsed as an image source.
+                inputs = processor(
+                    images=raw_image, text=prompt, return_tensors="pt"
+                ).to(
                     model_management.get_torch_device(), torch.float16
                 )
                 output = model.generate(
@@ -87,6 +99,24 @@ class LlavaImg2Txt:
         torch.cuda.empty_cache()
 
         return caption
+
+    @staticmethod
+    def __configure_processor(processor, model):
+        """
+        Newer transformers expand image tokens in the processor and need
+        `patch_size` and `vision_feature_select_strategy`. The hub config of
+        llava-1.5 does not set them, so copy them from the model config.
+        """
+        if getattr(processor, "patch_size", None) is None:
+            patch_size = getattr(
+                getattr(model.config, "vision_config", None), "patch_size", None
+            )
+            if patch_size is not None:
+                processor.patch_size = patch_size
+        if getattr(processor, "vision_feature_select_strategy", None) is None:
+            strategy = getattr(model.config, "vision_feature_select_strategy", None)
+            if strategy is not None:
+                processor.vision_feature_select_strategy = strategy
 
     def clean_output(self, decoded_output, delimiter=","):
         output_only = decoded_output.split("ASSISTANT: ")[1]

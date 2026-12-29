@@ -24,7 +24,10 @@ For MiniCPM
 transformers<=4.41.2
 timm>=1.0.7
 sentencepiece
+peft>=0.10.0,<0.14
 ```
+
+MiniCPM-V-2's model code imports `peft`. Releases from 0.14 on need a newer `transformers` than the 4.41.2 pin, so `peft` stays below 0.14.
 
 ## Installation
 
